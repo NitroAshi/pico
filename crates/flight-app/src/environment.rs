@@ -17,7 +17,7 @@ const GRASS: usize = 4;
 const ROCK: usize = 5;
 const PALM_SIDE: usize = 6;
 
-const SOURCE_START: u32 = 15;
+const SOURCE_START: u32 = 0;
 const WATER_START: u32 = SOURCE_START + SOURCE_COUNT as u32;
 const WATER_VARIANTS: u32 = 8;
 const GLINT_START: u32 = WATER_START + WATER_VARIANTS;

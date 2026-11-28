@@ -3,10 +3,11 @@ use std::{error::Error, io, sync::Arc};
 use flight_core::FlightState;
 use winit::{dpi::PhysicalSize, window::Window};
 
+use crate::aircraft::FlightEffects;
 use crate::scene::{self, Camera, TILE, TILE_COUNT, Vertex};
 
 const INITIAL_VERTEX_CAPACITY: usize = 720;
-const PIXEL_FRAME: wgpu::Extent3d = wgpu::Extent3d {
+pub(crate) const PIXEL_FRAME: wgpu::Extent3d = wgpu::Extent3d {
     width: 360,
     height: 225,
     depth_or_array_layers: 1,
@@ -19,6 +20,8 @@ pub struct Renderer {
     config: wgpu::SurfaceConfiguration,
     size: PhysicalSize<u32>,
     pipeline: wgpu::RenderPipeline,
+    effects_pipeline: wgpu::RenderPipeline,
+    hud_pipeline: wgpu::RenderPipeline,
     atlas: wgpu::BindGroup,
     pixel_frame: wgpu::TextureView,
     present_pipeline: wgpu::RenderPipeline,
@@ -56,9 +59,35 @@ impl Renderer {
         surface.configure(&device, &config);
         let depth = depth_view(&device);
         let shader = device.create_shader_module(wgpu::include_wgsl!("sprites.wgsl"));
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Sprite pipeline"),
-            layout: None,
+        let atlas_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Sprite atlas layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Sprite layout"),
+            bind_group_layouts: &[&atlas_layout],
+            push_constant_ranges: &[],
+        });
+        let mut sprite_pipeline = wgpu::RenderPipelineDescriptor {
+            label: Some("World sprites"),
+            layout: Some(&layout),
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vertex_main"),
@@ -66,7 +95,7 @@ impl Renderer {
                 buffers: &[wgpu::VertexBufferLayout {
                     array_stride: size_of::<Vertex>() as u64,
                     step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x2],
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x2, 2 => Float32x2, 3 => Float32],
                 }],
             },
             fragment: Some(wgpu::FragmentState {
@@ -90,7 +119,22 @@ impl Renderer {
             multisample: Default::default(),
             multiview: None,
             cache: None,
-        });
+        };
+        let pipeline = device.create_render_pipeline(&sprite_pipeline);
+        sprite_pipeline.label = Some("Translucent flight effects");
+        sprite_pipeline
+            .depth_stencil
+            .as_mut()
+            .unwrap()
+            .depth_write_enabled = false;
+        let effects_pipeline = device.create_render_pipeline(&sprite_pipeline);
+        sprite_pipeline.label = Some("Pixel HUD");
+        sprite_pipeline
+            .depth_stencil
+            .as_mut()
+            .unwrap()
+            .depth_compare = wgpu::CompareFunction::Always;
+        let hud_pipeline = device.create_render_pipeline(&sprite_pipeline);
 
         let dimensions = wgpu::Extent3d {
             width: TILE * TILE_COUNT,
@@ -119,7 +163,7 @@ impl Renderer {
         );
         let atlas = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Pixel atlas"),
-            layout: &pipeline.get_bind_group_layout(0),
+            layout: &atlas_layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -186,6 +230,8 @@ impl Renderer {
             config,
             size,
             pipeline,
+            effects_pipeline,
+            hud_pipeline,
             atlas,
             pixel_frame,
             present_pipeline,
@@ -205,7 +251,12 @@ impl Renderer {
         }
     }
 
-    pub fn draw(&mut self, state: &FlightState, camera: Camera) -> Result<(), Box<dyn Error>> {
+    pub fn draw(
+        &mut self,
+        state: &FlightState,
+        camera: Camera,
+        effects: &FlightEffects,
+    ) -> Result<(), Box<dyn Error>> {
         if self.size.width == 0 || self.size.height == 0 {
             return Ok(());
         }
@@ -219,7 +270,8 @@ impl Renderer {
             Err(error) => return Err(error.into()),
         };
         let aspect = PIXEL_FRAME.width as f32 / PIXEL_FRAME.height as f32;
-        scene::build(&mut self.vertices, state, camera, aspect);
+        let [world_end, effects_end] =
+            scene::build(&mut self.vertices, state, camera, aspect, effects);
         let capacity = self.buffer.size() as usize / size_of::<Vertex>();
         if self.vertices.len() > capacity {
             self.buffer =
@@ -259,7 +311,13 @@ impl Renderer {
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.atlas, &[]);
             pass.set_vertex_buffer(0, self.buffer.slice(..));
-            pass.draw(0..self.vertices.len() as u32, 0..1);
+            pass.draw(0..world_end, 0..1);
+            if world_end != effects_end {
+                pass.set_pipeline(&self.effects_pipeline);
+                pass.draw(world_end..effects_end, 0..1);
+            }
+            pass.set_pipeline(&self.hud_pipeline);
+            pass.draw(effects_end..self.vertices.len() as u32, 0..1);
         }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
