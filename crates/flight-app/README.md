@@ -21,7 +21,11 @@ and indicates a crash.
 Open a successful **Flight CI** run in GitHub Actions and download
 `flight-app-macos-arm64` for Apple Silicon or `flight-app-macos-x86_64`
 for Intel. Unzip the Actions download, extract the enclosed `.tar.gz`, and
-run `./flight-app` from the extracted folder in Terminal. The archive
+run `./flight-app` from the extracted folder in Terminal.
+
+For versioned downloads, pushing a `v*` tag starts the same checks and
+publishes both `.tar.gz` files under **Assets** on GitHub Releases after
+they pass. Extract the archive for your Mac and run `./flight-app`. The archive
 contains the executable with the sprites included. The preview is not notarized.
 
 The macOS jobs verify the architecture, tests, and release build. Try the
