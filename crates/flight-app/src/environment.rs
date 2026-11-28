@@ -158,10 +158,11 @@ pub(super) fn draw(
     let [x, z] = ISLAND_CENTER;
     for [dx, dz, size] in PALMS {
         for layer in 0..PALM_LAYERS {
-            let y = ISLAND_HEIGHT + 0.15 + layer as f32 * size * 0.33;
+            let crown_width = size * 1.32;
+            let y = ISLAND_HEIGHT + 0.15 + layer as f32 * size * 0.38;
             world.draw(
                 vertices,
-                horizontal(x + dx, y, z + dz, size, size),
+                horizontal(x + dx, y, z + dz, crown_width, crown_width),
                 PALM_START + layer,
                 1.0,
             );
@@ -406,17 +407,21 @@ fn island_pixel(index: usize, layer: u32, x: i32, y: i32) -> [u8; 4] {
         return source_pixel(SAND, x, y);
     }
 
+    if layer == 1 {
+        // These texels cover vertical faces, so the horizontal shoreline mask
+        // must not cut holes in the rock wall.
+        let [r, g, b, _] = source_pixel(ROCK, x + y / 4, y / 2);
+        let strata = [1, 7, 4, 13][(y / 8) as usize];
+        let shade = strata + variation / 3;
+        return [
+            (r / 2 + 32) - shade,
+            (g / 2 + 34) - shade,
+            (b / 2 + 34) - shade,
+            255,
+        ];
+    }
     if radius > land_edge {
         return [0; 4];
-    }
-    if layer == 1 {
-        let [r, g, b, a] = source_pixel(ROCK, x, y);
-        return [
-            r.saturating_sub(17),
-            g.saturating_sub(17),
-            b.saturating_sub(14),
-            a,
-        ];
     }
 
     let sand_start = land_edge - 0.18 + detail * 0.56;
@@ -434,9 +439,9 @@ fn island_pixel(index: usize, layer: u32, x: i32, y: i32) -> [u8; 4] {
 fn palm_pixel(layer: u32, x: i32, y: i32) -> [u8; 4] {
     let dx = x - 8 + (layer == 0) as i32;
     let dy = y - 8;
-    // Stem bends across the lower slices. Crown uses seven radial fronds.
+    // Stem bends across the lower slices. Crown uses five outlined fronds.
     if layer < 2 {
-        return if dx * dx + dy * dy <= 2 {
+        return if dx * dx + dy * dy <= 4 {
             source_pixel(PALM_SIDE, 7, 7)
         } else {
             [0; 4]
@@ -445,12 +450,15 @@ fn palm_pixel(layer: u32, x: i32, y: i32) -> [u8; 4] {
     let point = Vec2::new(dx as f32, dy as f32);
     let radius = point.length();
     let angle = point.y.atan2(point.x);
-    let spread = 6.5 - (layer as f32 - 2.0) * 1.65;
-    if radius > spread * (0.67 + 0.33 * (angle * 7.0).cos()) {
+    let spread = 7.3 - (layer as f32 - 2.0) * 1.30;
+    let edge = spread * (0.72 + 0.28 * (angle * 5.0).cos());
+    if radius > edge {
         return [0; 4];
     }
+    if layer == 2 || radius > edge - 1.15 {
+        return source_pixel(PALM_SIDE, 6, 1);
+    }
     match layer {
-        2 => source_pixel(PALM_SIDE, 6, 1),
         3 => source_pixel(PALM_SIDE, 7, 3),
         _ => [109, 166, 68, 255],
     }
@@ -521,6 +529,22 @@ mod tests {
     }
 
     #[test]
+    fn cliff_faces_stay_opaque_outside_the_top_surface_mask() {
+        for island in 0..ISLANDS.len() {
+            for y in 0..TILE as i32 {
+                for x in 0..TILE as i32 {
+                    assert_eq!(island_pixel(island, 1, x, y)[3], 255);
+                }
+            }
+            assert_eq!(island_pixel(island, 2, 0, 0)[3], 0);
+            assert_ne!(
+                island_pixel(island, 1, 0, 0),
+                island_pixel(island, 1, 0, 31)
+            );
+        }
+    }
+
+    #[test]
     fn scenery_masks_and_visibility_are_distinct() {
         assert!((scenery_coverage(305.0) - 0.5).abs() < f32::EPSILON);
         assert_eq!(scenery_coverage(BACKDROP_HIDDEN), 0.0);
@@ -549,6 +573,8 @@ mod tests {
         assert_eq!(palm_pixel(0, 0, 0), [0; 4]);
         assert_eq!(palm_pixel(1, 8, 8), [138, 90, 50, 255]);
         assert_eq!(palm_pixel(4, 8, 8), [109, 166, 68, 255]);
+        assert_eq!(palm_pixel(3, 14, 8), [44, 103, 44, 255]);
+        assert_eq!(palm_pixel(3, 15, 8), [0; 4]);
         for layer in 0..CLOUD_LAYERS {
             assert_eq!(cloud_pixel(layer, 0, 0), [0; 4]);
             assert_eq!(cloud_pixel(layer, 16, 13)[3], 255);
