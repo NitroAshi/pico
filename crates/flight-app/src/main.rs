@@ -1,10 +1,13 @@
+mod aircraft;
+mod hud;
 mod input;
 mod renderer;
 mod scene;
 
 use std::{error::Error, sync::Arc, time::Instant};
 
-use flight_core::Simulation;
+use aircraft::FlightEffects;
+use flight_core::{FlightCommand, Simulation};
 use input::FixedFrame;
 use renderer::Renderer;
 use scene::Camera;
@@ -22,6 +25,7 @@ struct App {
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
     simulation: Simulation,
+    effects: FlightEffects,
     frame: FixedFrame,
     last_frame: Option<Instant>,
     focused: bool,
@@ -141,6 +145,10 @@ impl ApplicationHandler for App {
                         self.frame
                             .advance(now.duration_since(last).as_secs_f64(), |input| {
                                 self.simulation.step(input);
+                                self.effects.advance(
+                                    self.simulation.state(),
+                                    input.command == Some(FlightCommand::Reset),
+                                );
                             });
                     }
                 }
@@ -154,7 +162,8 @@ impl ApplicationHandler for App {
                     self.update_title(&window);
                 }
                 if let Some(renderer) = &mut self.renderer
-                    && let Err(error) = renderer.draw(self.simulation.state(), self.camera)
+                    && let Err(error) =
+                        renderer.draw(self.simulation.state(), self.camera, &self.effects)
                 {
                     return self.stop_with_error(events, error);
                 }
