@@ -5,10 +5,10 @@ Run from the workspace with `cargo run --locked -p flight-app`.
 | Control | Action |
 | --- | --- |
 | 1 / 2 / 3 | Overhead / chase / cockpit |
-| A / D | Roll |
-| Up / Down | Pitch |
+| A / D or Left / Right | Roll |
+| W / S or Up / Down | Pitch up / down |
 | Q / E | Yaw |
-| W / S | Raise / lower throttle |
+| Z / X | Lower / raise throttle |
 | Hold right mouse button and move | Pitch and yaw |
 | R | Reset the flight |
 | Esc | Exit |

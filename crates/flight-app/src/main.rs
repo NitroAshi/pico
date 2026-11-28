@@ -38,7 +38,7 @@ impl App {
 
     fn update_title(&self, window: &Window) {
         window.set_title(&format!(
-            "Island Flight | {}{} | 1/2/3 View · WASD / Arrows / QE · Hold RMB · R Reset",
+            "Island Flight | {}{} | 1/2/3 View · WASD / Arrows · QE Yaw · ZX Throttle · Hold RMB · R Reset",
             self.camera.label(),
             self.crash_label,
         ));

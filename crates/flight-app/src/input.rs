@@ -37,8 +37,9 @@ impl Input {
         }
     }
 
-    fn axis(&self, positive: KeyCode, negative: KeyCode) -> f32 {
-        f32::from(self.keys.contains(&positive)) - f32::from(self.keys.contains(&negative))
+    fn axis(&self, positive: &[KeyCode], negative: &[KeyCode]) -> f32 {
+        let pressed = |keys: &[KeyCode]| keys.iter().any(|key| self.keys.contains(key));
+        f32::from(pressed(positive)) - f32::from(pressed(negative))
     }
 
     fn next_step(&mut self) -> FlightInput {
@@ -46,10 +47,10 @@ impl Input {
         let [mouse_yaw, mouse_pitch] = std::mem::take(&mut self.mouse);
         // Touch adapters can supply normalized axes at this same snapshot boundary.
         FlightInput {
-            roll: self.axis(KeyD, KeyA),
-            pitch: (self.axis(ArrowUp, ArrowDown) + mouse_pitch).clamp(-1.0, 1.0),
-            yaw: (self.axis(KeyE, KeyQ) + mouse_yaw).clamp(-1.0, 1.0),
-            throttle_delta: self.axis(KeyW, KeyS),
+            roll: self.axis(&[KeyD, ArrowRight], &[KeyA, ArrowLeft]),
+            pitch: (self.axis(&[KeyW, ArrowUp], &[KeyS, ArrowDown]) + mouse_pitch).clamp(-1.0, 1.0),
+            yaw: (self.axis(&[KeyE], &[KeyQ]) + mouse_yaw).clamp(-1.0, 1.0),
+            throttle_delta: self.axis(&[KeyX], &[KeyZ]),
             command: self.commands.pop_front(),
         }
     }
@@ -99,6 +100,8 @@ mod tests {
         let dt = f64::from(FIXED_DT);
         let mut frame = FixedFrame::default();
         frame.input.key(KeyCode::KeyW, true);
+        frame.input.key(KeyCode::ArrowLeft, true);
+        frame.input.key(KeyCode::KeyX, true);
         frame.input.key(KeyCode::KeyR, true);
         frame.input.mouse_button(true);
         frame.input.mouse_motion((20.0, -20.0));
@@ -106,9 +109,61 @@ mod tests {
         frame.clear();
         frame.advance(dt * 0.5, |_| panic!("old frame time survived"));
         frame.advance(dt * 0.5, |input| {
-            assert_eq!([input.throttle_delta, input.yaw, input.pitch], [0.0; 3]);
+            assert_eq!(
+                [input.throttle_delta, input.yaw, input.pitch, input.roll],
+                [0.0; 4]
+            );
             assert!(input.command.is_none());
         });
+    }
+
+    #[test]
+    fn roll_aliases_share_one_axis() {
+        use KeyCode::*;
+
+        let mut input = Input::default();
+        input.key(KeyA, true);
+        input.key(ArrowLeft, true);
+        assert_eq!(input.next_step().roll, -1.0);
+
+        input.key(KeyA, false);
+        assert_eq!(input.next_step().roll, -1.0);
+        input.key(KeyD, true);
+        assert_eq!(input.next_step().roll, 0.0);
+        input.key(ArrowLeft, false);
+        assert_eq!(input.next_step().roll, 1.0);
+        input.key(KeyD, false);
+
+        input.key(ArrowRight, true);
+        assert_eq!(input.next_step().roll, 1.0);
+    }
+
+    #[test]
+    fn pitch_aliases_and_throttle_can_be_used_independently() {
+        use KeyCode::*;
+
+        let mut input = Input::default();
+        input.key(KeyW, true);
+        input.key(ArrowUp, true);
+        input.key(KeyZ, true);
+        let step = input.next_step();
+        assert_eq!([step.pitch, step.throttle_delta], [1.0, -1.0]);
+
+        input.key(KeyW, false);
+        assert_eq!(input.next_step().pitch, 1.0);
+        input.key(KeyS, true);
+        input.key(KeyX, true);
+        let step = input.next_step();
+        assert_eq!([step.pitch, step.throttle_delta], [0.0, 0.0]);
+
+        input.key(ArrowUp, false);
+        input.key(KeyZ, false);
+        let step = input.next_step();
+        assert_eq!([step.pitch, step.throttle_delta], [-1.0, 1.0]);
+
+        input.key(KeyS, false);
+        input.key(ArrowDown, true);
+        assert_eq!(input.next_step().pitch, -1.0);
     }
 
     #[test]
