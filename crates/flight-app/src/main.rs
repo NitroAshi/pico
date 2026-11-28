@@ -1,3 +1,4 @@
+mod environment;
 mod input;
 mod renderer;
 mod scene;
