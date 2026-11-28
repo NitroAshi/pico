@@ -1,0 +1,12 @@
+[package]
+name = "flight-app"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bytemuck = { version = "1", features = ["derive"] }
+flight-core = { path = "../flight-core" }
+glam = "0.30"
+pollster = "0.4"
+wgpu = "24.0.5"
+winit = "0.30"
