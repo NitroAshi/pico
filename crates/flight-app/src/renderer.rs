@@ -5,7 +5,7 @@ use winit::{dpi::PhysicalSize, window::Window};
 
 use crate::scene::{self, Camera, TILE, TILE_COUNT, Vertex};
 
-const MAX_VERTICES: usize = 720;
+const INITIAL_VERTEX_CAPACITY: usize = 720;
 const PIXEL_FRAME: wgpu::Extent3d = wgpu::Extent3d {
     width: 360,
     height: 225,
@@ -178,12 +178,7 @@ impl Renderer {
                 resource: wgpu::BindingResource::TextureView(&pixel_frame),
             }],
         });
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Sprite vertices"),
-            size: (MAX_VERTICES * size_of::<Vertex>()) as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let buffer = sprite_buffer(&device, INITIAL_VERTEX_CAPACITY);
         Ok(Self {
             surface,
             device,
@@ -197,7 +192,7 @@ impl Renderer {
             present_frame,
             depth,
             buffer,
-            vertices: Vec::with_capacity(MAX_VERTICES),
+            vertices: Vec::with_capacity(INITIAL_VERTEX_CAPACITY),
         })
     }
 
@@ -225,9 +220,15 @@ impl Renderer {
         };
         let aspect = PIXEL_FRAME.width as f32 / PIXEL_FRAME.height as f32;
         scene::build(&mut self.vertices, state, camera, aspect);
+        let capacity = self.buffer.size() as usize / size_of::<Vertex>();
+        if self.vertices.len() > capacity {
+            self.buffer =
+                sprite_buffer(&self.device, grown_capacity(capacity, self.vertices.len()));
+        }
         self.queue
             .write_buffer(&self.buffer, 0, bytemuck::cast_slice(&self.vertices));
 
+        let frame_size = PhysicalSize::new(frame.texture.width(), frame.texture.height());
         let view = frame.texture.create_view(&Default::default());
         let mut encoder = self.device.create_command_encoder(&Default::default());
         {
@@ -272,7 +273,7 @@ impl Renderer {
                 })],
                 ..Default::default()
             });
-            let [x, y, width, height] = pixel_viewport(self.size);
+            let [x, y, width, height] = pixel_viewport(frame_size);
             pass.set_viewport(x as f32, y as f32, width as f32, height as f32, 0.0, 1.0);
             pass.set_pipeline(&self.present_pipeline);
             pass.set_bind_group(0, &self.present_frame, &[]);
@@ -282,6 +283,19 @@ impl Renderer {
         frame.present();
         Ok(())
     }
+}
+
+fn grown_capacity(current: usize, required: usize) -> usize {
+    required.max(current * 2)
+}
+
+fn sprite_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Sprite vertices"),
+        size: (capacity * size_of::<Vertex>()) as u64,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
 }
 
 fn pixel_viewport(size: PhysicalSize<u32>) -> [u32; 4] {
@@ -321,6 +335,13 @@ fn depth_view(device: &wgpu::Device) -> wgpu::TextureView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vertex_buffer_grows_geometrically_and_fits_large_uploads() {
+        assert_eq!(grown_capacity(720, 721), 1440);
+        assert_eq!(grown_capacity(720, 2400), 2400);
+        assert_eq!(grown_capacity(2400, 2401), 4800);
+    }
 
     #[test]
     fn centers_integer_pixels_in_the_window() {
