@@ -33,14 +33,16 @@ jobs:
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
       - run: cargo test --workspace --locked
       - run: cargo build --release --locked -p flight-app
-      - name: Package executable
+      - name: Package macOS app and disk image
         run: |
-          test "$(lipo target/release/flight-app -archs)" = arm64
+          crates/flight-app/macos/package.sh target/release/flight-app flight-app-macos-arm64.dmg
           tar -czf flight-app-macos-arm64.tar.gz -C target/release flight-app
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: flight-app-macos-arm64
-          path: flight-app-macos-arm64.tar.gz
+          path: |
+            flight-app-macos-arm64.dmg
+            flight-app-macos-arm64.tar.gz
           if-no-files-found: error
 
   release:
@@ -56,17 +58,29 @@ jobs:
         with:
           name: flight-app-macos-arm64
           path: release-assets
-      - name: Publish macOS archive
+      - name: Publish macOS downloads
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          asset=release-assets/flight-app-macos-arm64.tar.gz
-          test -s "$asset"
+          assets=(release-assets/flight-app-macos-arm64.{dmg,tar.gz})
+          for asset in "${assets[@]}"; do
+            test -s "$asset"
+          done
           if uploaded=$(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name'); then
-            if ! grep -Fxq -- "${asset##*/}" <<< "$uploaded"; then
-              gh release upload "$GITHUB_REF_NAME" "$asset"
-            fi
+            for asset in "${assets[@]}"; do
+              if ! grep -Fxq -- "${asset##*/}" <<< "$uploaded"; then
+                gh release upload "$GITHUB_REF_NAME" "$asset"
+              fi
+            done
           else
-            gh release create "$GITHUB_REF_NAME" "$asset" --verify-tag --generate-notes
+            notes=$(cat <<'NOTES'
+          **Apple Silicon Mac:** open the `.dmg`, drag Island Flight into Applications, and double-click it in Finder.
+
+          This preview uses ad-hoc signing and has no Apple Developer ID signature or notarization. On a trusted download from this release, use **System Settings → Privacy & Security → Open Anyway** after attempting to launch. If necessary, remove quarantine from the installed app only: `xattr -rd com.apple.quarantine "/Applications/Island Flight.app"`.
+
+          The `.tar.gz` remains available for terminal use.
+          NOTES
+            )
+            gh release create "$GITHUB_REF_NAME" "${assets[@]}" --verify-tag --generate-notes --notes "$notes"
           fi
