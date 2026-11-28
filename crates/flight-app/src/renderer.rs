@@ -6,6 +6,11 @@ use winit::{dpi::PhysicalSize, window::Window};
 use crate::scene::{self, Camera, TILE, TILE_COUNT, Vertex};
 
 const MAX_VERTICES: usize = 720;
+const PIXEL_FRAME: wgpu::Extent3d = wgpu::Extent3d {
+    width: 360,
+    height: 225,
+    depth_or_array_layers: 1,
+};
 
 pub struct Renderer {
     surface: wgpu::Surface<'static>,
@@ -15,6 +20,9 @@ pub struct Renderer {
     size: PhysicalSize<u32>,
     pipeline: wgpu::RenderPipeline,
     atlas: wgpu::BindGroup,
+    pixel_frame: wgpu::TextureView,
+    present_pipeline: wgpu::RenderPipeline,
+    present_frame: wgpu::BindGroup,
     depth: wgpu::TextureView,
     buffer: wgpu::Buffer,
     vertices: Vec<Vertex>,
@@ -46,7 +54,7 @@ impl Renderer {
             .get_default_config(&adapter, size.width.max(1), size.height.max(1))
             .ok_or_else(|| io::Error::other("No compatible surface format"))?;
         surface.configure(&device, &config);
-        let depth = depth_view(&device, &config);
+        let depth = depth_view(&device);
         let shader = device.create_shader_module(wgpu::include_wgsl!("sprites.wgsl"));
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("Sprite pipeline"),
@@ -127,6 +135,49 @@ impl Renderer {
                 },
             ],
         });
+        let pixel_frame = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("Pixel frame"),
+                size: PIXEL_FRAME,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: config.format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        let present_shader = device.create_shader_module(wgpu::include_wgsl!("present.wgsl"));
+        let present_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Present pixel frame"),
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &present_shader,
+                entry_point: Some("vertex_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &present_shader,
+                entry_point: Some("fragment_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(config.format.into())],
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+        let present_frame = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Pixel frame for presentation"),
+            layout: &present_pipeline.get_bind_group_layout(0),
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&pixel_frame),
+            }],
+        });
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Sprite vertices"),
             size: (MAX_VERTICES * size_of::<Vertex>()) as u64,
@@ -141,6 +192,9 @@ impl Renderer {
             size,
             pipeline,
             atlas,
+            pixel_frame,
+            present_pipeline,
+            present_frame,
             depth,
             buffer,
             vertices: Vec::with_capacity(MAX_VERTICES),
@@ -153,7 +207,6 @@ impl Renderer {
             self.config.width = size.width;
             self.config.height = size.height;
             self.surface.configure(&self.device, &self.config);
-            self.depth = depth_view(&self.device, &self.config);
         }
     }
 
@@ -170,7 +223,7 @@ impl Renderer {
             Err(wgpu::SurfaceError::Timeout) => return Ok(()),
             Err(error) => return Err(error.into()),
         };
-        let aspect = self.config.width as f32 / self.config.height as f32;
+        let aspect = PIXEL_FRAME.width as f32 / PIXEL_FRAME.height as f32;
         scene::build(&mut self.vertices, state, camera, aspect);
         self.queue
             .write_buffer(&self.buffer, 0, bytemuck::cast_slice(&self.vertices));
@@ -180,7 +233,7 @@ impl Renderer {
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
+                    view: &self.pixel_frame,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
@@ -207,21 +260,54 @@ impl Renderer {
             pass.set_vertex_buffer(0, self.buffer.slice(..));
             pass.draw(0..self.vertices.len() as u32, 0..1);
         }
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            let [x, y, width, height] = pixel_viewport(self.size);
+            pass.set_viewport(x as f32, y as f32, width as f32, height as f32, 0.0, 1.0);
+            pass.set_pipeline(&self.present_pipeline);
+            pass.set_bind_group(0, &self.present_frame, &[]);
+            pass.draw(0..3, 0..1);
+        }
         self.queue.submit([encoder.finish()]);
         frame.present();
         Ok(())
     }
 }
 
-fn depth_view(device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) -> wgpu::TextureView {
+fn pixel_viewport(size: PhysicalSize<u32>) -> [u32; 4] {
+    let width = PIXEL_FRAME.width;
+    let height = PIXEL_FRAME.height;
+    let scale = (size.width / width).min(size.height / height);
+    let (width, height) = if scale > 0 {
+        (width * scale, height * scale)
+    } else if size.width * height <= size.height * width {
+        (size.width, (size.width * height / width).max(1))
+    } else {
+        ((size.height * width / height).max(1), size.height)
+    };
+    [
+        (size.width - width) / 2,
+        (size.height - height) / 2,
+        width,
+        height,
+    ]
+}
+
+fn depth_view(device: &wgpu::Device) -> wgpu::TextureView {
     device
         .create_texture(&wgpu::TextureDescriptor {
             label: Some("Sprite depth"),
-            size: wgpu::Extent3d {
-                width: config.width,
-                height: config.height,
-                depth_or_array_layers: 1,
-            },
+            size: PIXEL_FRAME,
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -230,4 +316,34 @@ fn depth_view(device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) -> wgp
             view_formats: &[],
         })
         .create_view(&Default::default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn centers_integer_pixels_in_the_window() {
+        assert_eq!(
+            pixel_viewport(PhysicalSize::new(1080, 680)),
+            [0, 2, 1080, 675]
+        );
+        assert_eq!(
+            pixel_viewport(PhysicalSize::new(1600, 450)),
+            [440, 0, 720, 450]
+        );
+    }
+
+    #[test]
+    fn fits_small_windows_without_a_zero_viewport() {
+        assert_eq!(
+            pixel_viewport(PhysicalSize::new(200, 200)),
+            [0, 37, 200, 125]
+        );
+        assert_eq!(
+            pixel_viewport(PhysicalSize::new(400, 100)),
+            [120, 0, 160, 100]
+        );
+        assert_eq!(pixel_viewport(PhysicalSize::new(1, 1)), [0, 0, 1, 1]);
+    }
 }
