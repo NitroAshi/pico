@@ -1,19 +1,16 @@
 use bytemuck::{Pod, Zeroable};
-use flight_core::{FlightState, ISLAND_CENTER, ISLAND_HEIGHT, ISLAND_RADIUS, SEA_LEVEL};
+use flight_core::FlightState;
 use glam::{Mat4, Quat, Vec3};
 
 use crate::{
     aircraft::{self, FlightEffects},
-    hud,
+    environment, hud,
 };
 
 pub const TILE: u32 = 32;
-const AIRCRAFT: u32 = ISLAND_TOP + 1;
+const AIRCRAFT: u32 = environment::ATLAS_END;
 const HUD: u32 = AIRCRAFT + aircraft::TILE_COUNT;
 pub const TILE_COUNT: u32 = HUD + hud::TILE_COUNT;
-const OCEAN: u32 = 0;
-const SHORE: u32 = 1;
-const ISLAND_TOP: u32 = 7;
 
 #[derive(Clone, Copy, Default)]
 pub enum Camera {
@@ -32,7 +29,7 @@ impl Camera {
         }
     }
 
-    fn matrix(self, position: Vec3, rotation: Quat, aspect: f32) -> Mat4 {
+    fn matrix(self, position: Vec3, rotation: Quat, aspect: f32) -> (Mat4, Vec3) {
         let forward = rotation * Vec3::Z;
         let (eye, target, up) = match self {
             Self::Overhead => (position + Vec3::Y * 540.0, position, Vec3::Z),
@@ -65,7 +62,7 @@ impl Camera {
             }
             _ => Mat4::perspective_lh(60_f32.to_radians(), aspect, 0.5, 3_000.0),
         };
-        projection * Mat4::look_at_lh(eye, target, up)
+        (projection * Mat4::look_at_lh(eye, target, up), eye)
     }
 }
 
@@ -74,6 +71,7 @@ impl Camera {
 pub struct Vertex {
     pub(crate) position: [f32; 4],
     uv: [f32; 2],
+    environment: [f32; 2],
     pub(crate) opacity: f32,
 }
 
@@ -88,6 +86,34 @@ pub(crate) fn quad_region(
     tile: u32,
     region: [u32; 4],
 ) {
+    push_quad(vertices, matrix, corners, tile, region, [[0.0, 1.0]; 4]);
+}
+
+pub(super) fn quad_with_environment(
+    vertices: &mut Vec<Vertex>,
+    matrix: Mat4,
+    corners: [Vec3; 4],
+    tile: u32,
+    environment: [[f32; 2]; 4],
+) {
+    push_quad(
+        vertices,
+        matrix,
+        corners,
+        tile,
+        [0, 0, TILE, TILE],
+        environment,
+    );
+}
+
+fn push_quad(
+    vertices: &mut Vec<Vertex>,
+    matrix: Mat4,
+    corners: [Vec3; 4],
+    tile: u32,
+    region: [u32; 4],
+    environment: [[f32; 2]; 4],
+) {
     let atlas_width = (TILE * TILE_COUNT) as f32;
     let [x, y, width, height] = region;
     let x = (tile * TILE + x) as f32;
@@ -101,6 +127,7 @@ pub(crate) fn quad_region(
         vertices.push(Vertex {
             position: (matrix * corners[index].extend(1.0)).to_array(),
             uv: uv[index],
+            environment: environment[index],
             opacity: 1.0,
         });
     }
@@ -125,39 +152,8 @@ pub fn build(
     vertices.clear();
     let position = Vec3::from_array(state.position);
     let rotation = aircraft::rotation(state);
-    let view = camera.matrix(position, rotation, aspect);
-    let [x, z] = ISLAND_CENTER;
-
-    const WATER_TILE: f32 = 400.0;
-    let water_x = (position.x / WATER_TILE).floor() * WATER_TILE;
-    let water_z = (position.z / WATER_TILE).floor() * WATER_TILE;
-    for row in -4..=5 {
-        for column in -4..=5 {
-            let x = water_x + column as f32 * WATER_TILE;
-            let z = water_z + row as f32 * WATER_TILE;
-            quad(
-                vertices,
-                view,
-                horizontal(x, SEA_LEVEL, z, 200.0, 200.0),
-                OCEAN,
-            );
-        }
-    }
-
-    for layer in 0..=6 {
-        let y = SEA_LEVEL + (ISLAND_HEIGHT - SEA_LEVEL) * layer as f32 / 6.0;
-        let tile = if layer == 6 {
-            ISLAND_TOP
-        } else {
-            SHORE + layer
-        };
-        quad(
-            vertices,
-            view,
-            horizontal(x, y, z, ISLAND_RADIUS, ISLAND_RADIUS),
-            tile,
-        );
-    }
+    let (view, eye) = camera.matrix(position, rotation, aspect);
+    environment::draw(vertices, camera, view, eye, position, aspect, effects.step);
 
     let external_view = !matches!(camera, Camera::Cockpit);
     if external_view {
@@ -183,23 +179,8 @@ pub fn atlas() -> Vec<u8> {
 }
 
 fn pixel(tile: u32, x: i32, y: i32) -> [u8; 4] {
-    let noise = (x * 19 + y * 11 + x * y * 7).rem_euclid(17) as u8;
     match tile {
-        OCEAN if y % 9 == 3 && (x + y * 3) % 17 < 6 => [58, 126, 149, 255],
-        OCEAN => [34, 95 + noise / 3, 123 + noise / 3, 255],
-        SHORE..=ISLAND_TOP => {
-            let (dx, dy) = (x as f32 - 15.5, y as f32 - 15.5);
-            let radius = dx.hypot(dy);
-            if radius > 15.7 - (noise % 3) as f32 * 0.25 {
-                [0; 4]
-            } else if tile == SHORE || tile == ISLAND_TOP && radius > 13.1 {
-                [191 + noise, 149 + noise, 89 + noise, 255]
-            } else if tile == ISLAND_TOP {
-                [53 + noise, 106 + noise * 2, 58 + noise, 255]
-            } else {
-                [91 + noise + tile as u8 * 6, 70 + noise, 53 + noise, 255]
-            }
-        }
+        tile if tile < AIRCRAFT => environment::pixel(tile, x, y),
         tile if tile < HUD => aircraft::pixel(tile - AIRCRAFT, x, y),
         tile => hud::pixel(tile - HUD, x as u32, y as u32),
     }

@@ -1,4 +1,5 @@
 mod aircraft;
+mod environment;
 mod hud;
 mod input;
 mod renderer;
