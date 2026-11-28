@@ -25,15 +25,7 @@ jobs:
       - run: cargo check --workspace --all-targets --locked
 
   macos:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: macos-15
-            arch: arm64
-          - runner: macos-15-intel
-            arch: x86_64
-    runs-on: ${{ matrix.runner }}
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -42,15 +34,13 @@ jobs:
       - run: cargo test --workspace --locked
       - run: cargo build --release --locked -p flight-app
       - name: Package executable
-        env:
-          EXPECTED_ARCH: ${{ matrix.arch }}
         run: |
-          lipo -verify_arch "$EXPECTED_ARCH" target/release/flight-app
-          tar -czf "flight-app-macos-${EXPECTED_ARCH}.tar.gz" -C target/release flight-app
+          test "$(lipo target/release/flight-app -archs)" = arm64
+          tar -czf flight-app-macos-arm64.tar.gz -C target/release flight-app
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: flight-app-macos-${{ matrix.arch }}
-          path: flight-app-macos-${{ matrix.arch }}.tar.gz
+          name: flight-app-macos-arm64
+          path: flight-app-macos-arm64.tar.gz
           if-no-files-found: error
 
   release:
@@ -64,24 +54,19 @@ jobs:
     steps:
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
-          pattern: flight-app-macos-*
+          name: flight-app-macos-arm64
           path: release-assets
-          merge-multiple: true
-      - name: Publish macOS archives
+      - name: Publish macOS archive
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          assets=(release-assets/flight-app-macos-{arm64,x86_64}.tar.gz)
-          for asset in "${assets[@]}"; do
-            test -s "$asset"
-          done
+          asset=release-assets/flight-app-macos-arm64.tar.gz
+          test -s "$asset"
           if uploaded=$(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name'); then
-            for asset in "${assets[@]}"; do
-              if ! grep -Fxq -- "${asset##*/}" <<< "$uploaded"; then
-                gh release upload "$GITHUB_REF_NAME" "$asset"
-              fi
-            done
+            if ! grep -Fxq -- "${asset##*/}" <<< "$uploaded"; then
+              gh release upload "$GITHUB_REF_NAME" "$asset"
+            fi
           else
-            gh release create "$GITHUB_REF_NAME" "${assets[@]}" --verify-tag --generate-notes
+            gh release create "$GITHUB_REF_NAME" "$asset" --verify-tag --generate-notes
           fi
