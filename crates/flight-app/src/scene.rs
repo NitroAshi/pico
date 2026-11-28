@@ -69,6 +69,7 @@ impl Camera {
 pub struct Vertex {
     position: [f32; 4],
     uv: [f32; 2],
+    // Distance fog strength and screen-door coverage, both normalized.
     environment: [f32; 2],
 }
 
