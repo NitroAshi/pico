@@ -1,0 +1,118 @@
+name: Cloudflare Workers Deploy
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: flight-cloudflare-production
+  cancel-in-progress: false
+
+env:
+  RUSTUP_TOOLCHAIN: "1.100.0"
+  TRUNK_VERSION: "0.22.2"
+  WRANGLER_VERSION: "4.169.0"
+  FLIGHT_URL: https://flight.picofly.workers.dev
+
+jobs:
+  deploy:
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify source and select build mode
+        id: source
+        shell: bash
+        run: |
+          if ! git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
+            echo "::error::Cloudflare deployments require a commit reachable from main."
+            exit 1
+          fi
+
+          if [[ -f Trunk.toml && -f index.html ]]; then
+            echo 'mode=wasm' >> "$GITHUB_OUTPUT"
+          elif [[ "$GITHUB_REF" == refs/heads/main && ! -e Trunk.toml && ! -e index.html ]] &&
+               [[ "$(git rev-parse HEAD)" == "$(git rev-parse refs/remotes/origin/main)" ]]; then
+            echo 'mode=smoke' >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Expected a complete Trunk project for release or the current main commit for a first smoke deployment."
+            exit 1
+          fi
+
+      - name: Build the WebAssembly site
+        if: steps.source.outputs.mode == 'wasm'
+        shell: bash
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target wasm32-unknown-unknown
+          cargo install trunk --version "=$TRUNK_VERSION" --locked
+          # Trunk forwards --locked to Cargo for the application build.
+          trunk build --release --locked --dist dist
+          test -n "$(find dist -type f -name '*.wasm' -size +0c -print -quit)"
+
+      - name: Build the static smoke page
+        if: steps.source.outputs.mode == 'smoke'
+        shell: bash
+        run: |
+          mkdir -p dist
+          cat > dist/index.html <<'HTML'
+          <!doctype html>
+          <html lang="en">
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1">
+          <title>Island Flight deployment check</title>
+          <h1>Island Flight deployment check</h1>
+          <p>The Island Flight web demo is coming in a later build.</p>
+          </html>
+          HTML
+
+      - name: Check deployment assets
+        shell: bash
+        run: |
+          test -s dist/index.html
+          printf '%s/%s/%s\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > dist/deployment-check.txt
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Install Wrangler
+        run: npm install --prefix "$RUNNER_TEMP/flight-wrangler" --no-save --no-audit --no-fund "wrangler@$WRANGLER_VERSION"
+
+      - name: Deploy to Cloudflare Workers
+        shell: bash
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          if [[ -z "$CLOUDFLARE_ACCOUNT_ID" || -z "$CLOUDFLARE_API_TOKEN" ]]; then
+            echo "::error::Configure CLOUDFLARE_ACCOUNT_ID and the CLOUDFLARE_API_TOKEN secret before deploying."
+            exit 1
+          fi
+          "$RUNNER_TEMP/flight-wrangler/node_modules/.bin/wrangler" deploy --config wrangler.jsonc
+
+      - name: Verify the public deployment
+        shell: bash
+        run: |
+          expected="$(cat dist/deployment-check.txt)"
+          for attempt in {1..12}; do
+            if actual="$(curl --fail --silent --show-error --max-time 10 "$FLIGHT_URL/deployment-check.txt?run=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$attempt")" &&
+               [[ "$actual" == "$expected" ]]; then
+              curl --fail --silent --show-error --max-time 10 --output /dev/null "$FLIGHT_URL/"
+              printf 'Verified deployment at %s/\n' "$FLIGHT_URL"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::The current deployment did not appear at $FLIGHT_URL."
+          exit 1
