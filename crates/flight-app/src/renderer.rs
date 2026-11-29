@@ -14,6 +14,8 @@ pub(crate) const PIXEL_FRAME: wgpu::Extent3d = wgpu::Extent3d {
 };
 
 pub struct Renderer {
+    #[cfg(target_arch = "wasm32")]
+    backend: wgpu::Backend,
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -33,7 +35,11 @@ pub struct Renderer {
 
 impl Renderer {
     pub async fn new(window: Arc<Window>) -> Result<Self, Box<dyn Error>> {
+        #[cfg(not(target_arch = "wasm32"))]
         let size = window.inner_size();
+        #[cfg(target_arch = "wasm32")]
+        let size = crate::web::surface_size(&window);
+        #[cfg(not(target_arch = "wasm32"))]
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends: if cfg!(target_os = "macos") {
                 wgpu::Backends::METAL
@@ -42,6 +48,12 @@ impl Renderer {
             },
             ..Default::default()
         });
+        #[cfg(target_arch = "wasm32")]
+        let instance = wgpu::util::new_instance_with_webgpu_detection(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::BROWSER_WEBGPU | wgpu::Backends::GL,
+            ..Default::default()
+        })
+        .await;
         let surface = instance.create_surface(window)?;
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
@@ -50,13 +62,29 @@ impl Renderer {
             })
             .await
             .ok_or_else(|| io::Error::other("No graphics adapter supports the flight window"))?;
-        let (device, queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor::default(), None)
-            .await?;
+        let descriptor = wgpu::DeviceDescriptor::default();
+        #[cfg(target_arch = "wasm32")]
+        let descriptor = wgpu::DeviceDescriptor {
+            required_limits: wgpu::Limits {
+                // The scene and presentation each use one RGBA8 color attachment.
+                max_color_attachments: 1,
+                ..wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits())
+            },
+            ..descriptor
+        };
+        let (device, queue) = adapter.request_device(&descriptor, None).await?;
+        #[cfg(target_arch = "wasm32")]
+        let size = web_surface_size(size, &device);
         let config = surface
             .get_default_config(&adapter, size.width.max(1), size.height.max(1))
             .ok_or_else(|| io::Error::other("No compatible surface format"))?;
+        #[cfg(target_arch = "wasm32")]
+        device.push_error_scope(wgpu::ErrorFilter::Validation);
         surface.configure(&device, &config);
+        #[cfg(not(target_arch = "wasm32"))]
+        let pixel_format = config.format;
+        #[cfg(target_arch = "wasm32")]
+        let pixel_format = wgpu::TextureFormat::Rgba8UnormSrgb;
         let depth = depth_view(&device);
         let shader = device.create_shader_module(wgpu::include_wgsl!("sprites.wgsl"));
         let atlas_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -103,7 +131,7 @@ impl Renderer {
                 entry_point: Some("fragment_main"),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: config.format,
+                    format: pixel_format,
                     blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
@@ -186,13 +214,18 @@ impl Renderer {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: config.format,
+                format: pixel_format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                     | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             })
             .create_view(&Default::default());
         let present_shader = device.create_shader_module(wgpu::include_wgsl!("present.wgsl"));
+        let present_entry = if cfg!(target_arch = "wasm32") && !config.format.is_srgb() {
+            "fragment_srgb_canvas"
+        } else {
+            "fragment_main"
+        };
         let present_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("Present pixel frame"),
             layout: None,
@@ -204,7 +237,7 @@ impl Renderer {
             },
             fragment: Some(wgpu::FragmentState {
                 module: &present_shader,
-                entry_point: Some("fragment_main"),
+                entry_point: Some(present_entry),
                 compilation_options: Default::default(),
                 targets: &[Some(config.format.into())],
             }),
@@ -223,7 +256,13 @@ impl Renderer {
             }],
         });
         let buffer = sprite_buffer(&device, INITIAL_VERTEX_CAPACITY);
+        #[cfg(target_arch = "wasm32")]
+        if let Some(error) = device.pop_error_scope().await {
+            return Err(error.into());
+        }
         Ok(Self {
+            #[cfg(target_arch = "wasm32")]
+            backend: adapter.get_info().backend,
             surface,
             device,
             queue,
@@ -240,6 +279,22 @@ impl Renderer {
             buffer,
             vertices: Vec::with_capacity(INITIAL_VERTEX_CAPACITY),
         })
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn backend_label(&self) -> &'static str {
+        match self.backend {
+            wgpu::Backend::BrowserWebGpu => "WebGPU",
+            _ => "WebGL2",
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn resize_if_changed(&mut self, size: PhysicalSize<u32>) {
+        let size = web_surface_size(size, &self.device);
+        if size != self.size {
+            self.resize(size);
+        }
     }
 
     pub fn resize(&mut self, size: PhysicalSize<u32>) {
@@ -341,6 +396,17 @@ impl Renderer {
         frame.present();
         Ok(())
     }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn web_surface_size(size: PhysicalSize<u32>, device: &wgpu::Device) -> PhysicalSize<u32> {
+    let limit = device.limits().max_texture_dimension_2d;
+    let longest = size.width.max(size.height);
+    if longest <= limit {
+        return size;
+    }
+    let scaled = |dimension| (u64::from(dimension) * u64::from(limit) / u64::from(longest)) as u32;
+    PhysicalSize::new(scaled(size.width), scaled(size.height))
 }
 
 fn grown_capacity(current: usize, required: usize) -> usize {
