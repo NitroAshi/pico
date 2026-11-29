@@ -11,9 +11,22 @@ fn vertex_main(@builtin(vertex_index) index: u32) -> VertexOut {
     return VertexOut(vec4f(uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0), 0.0, 1.0), uv);
 }
 
+fn load_pixel(uv: vec2f) -> vec4f {
+    let size = textureDimensions(pixel_frame);
+    let pixel = min(vec2u(uv * vec2f(size)), size - vec2u(1u));
+    return textureLoad(pixel_frame, pixel, 0);
+}
+
 @fragment
 fn fragment_main(in: VertexOut) -> @location(0) vec4f {
-    let size = textureDimensions(pixel_frame);
-    let pixel = min(vec2u(in.uv * vec2f(size)), size - vec2u(1u));
-    return textureLoad(pixel_frame, pixel, 0);
+    return load_pixel(in.uv);
+}
+
+// Browser canvases interpret their unorm contents as sRGB.
+@fragment
+fn fragment_srgb_canvas(in: VertexOut) -> @location(0) vec4f {
+    let color = load_pixel(in.uv);
+    let encoded = select(12.92 * color.rgb, 1.055 * pow(color.rgb, vec3f(1.0 / 2.4)) - 0.055,
+                         color.rgb > vec3f(0.0031308));
+    return vec4f(encoded, color.a);
 }
